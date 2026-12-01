@@ -13,7 +13,8 @@
 #   sh /root/releaser.sh repair            # reaplica os ajustes idempotentes (sysctl, daemon.json, Alloy, CRON…) e confere
 #
 # O setup é idempotente: se falhar, corrija o que ele apontou e rode de novo. As respostas ficam em /root/releaser.env
-# (só o root lê), e um setup seguinte não pergunta de novo o que já está lá.
+# (só o root lê), e um setup seguinte não pergunta de novo o que já está lá. As credenciais do Grafana (logs e métricas)
+# vêm da plataforma: o setup pede um token do GitLab (read_api), que não é gravado.
 #
 # Ao terminar, o contêiner 'releaser' está no ar e o comando 'io' está instalado no servidor. A configuração do Releaser
 # (token do GitLab, SMTP, pasta de backups) é feita pelo próprio 'io', no primeiro uso: Run now: io
@@ -21,7 +22,9 @@
 # Variáveis (ambiente ou /root/releaser.env; o setup pergunta as que faltarem):
 #
 #   HOST=apps.cnpxx.embrapa.br          nome do servidor (vira o hostname e o rótulo 'host' nos logs e nas métricas)
-#   LOKI_USER e LOKI_PASS               credenciais do Grafana do Embrapa I/O (peça por e-mail a io@embrapa.br)
+#   GITLAB_TOKEN=glpat-…                token do GitLab (read_api) de quem administra o servidor: com ele a plataforma
+#                                       entrega as credenciais do Grafana. Só pelo ambiente: o script não o grava
+#   LOKI_USER e LOKI_PASS               credenciais do Grafana, para quem já as tem (dispensam o token)
 #   DOCKER_POOL=172.30.0.0/16           faixa de onde o Docker tira as redes das builds (uma /24 por rede)
 #   RELEASER_DIR=/root/releaser         diretório de configuração do Releaser (montado em /data; mantenha em disco local)
 #   BACKUP_DIR=/root/backup             pasta dos backups de todas as builds (o 'io' pergunta por ela; aqui só é criada)
@@ -37,7 +40,7 @@ if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
 
 set -uo pipefail
 
-VERSION=1.26.11-1
+VERSION=1.26.12-1
 
 ENV_FILE=/root/releaser.env
 # shellcheck disable=SC1090
@@ -46,6 +49,7 @@ ENV_FILE=/root/releaser.env
 HOST=${HOST:-}
 LOKI_USER=${LOKI_USER:-}
 LOKI_PASS=${LOKI_PASS:-}
+GITLAB_TOKEN=${GITLAB_TOKEN:-}
 DOCKER_POOL=${DOCKER_POOL:-172.30.0.0/16}
 RELEASER_DIR=${RELEASER_DIR:-/root/releaser}
 BACKUP_DIR=${BACKUP_DIR:-/root/backup}
@@ -54,6 +58,8 @@ IO_TEST=${IO_TEST:-0}
 
 LOKI_URL=https://loki.embrapa.io/loki/api/v1/push
 PROMETHEUS_URL=https://prometheus.embrapa.io/api/v1/write
+CORE_URL=https://core.embrapa.io
+GITLAB_URL=https://git.embrapa.io
 
 LOG=/var/log/embrapa.io-releaser-setup.log
 STATE=/etc/embrapa-io-releaser
@@ -132,6 +138,7 @@ docker_snap () { snap list docker > /dev/null 2>&1; }
 docker_apt () { dpkg -s docker-ce > /dev/null 2>&1; }
 
 valid_host () { [[ "$1" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; }
+valid_token () { [[ "$1" =~ ^[A-Za-z0-9._-]{20,255}$ ]]; }
 valid_pool () { [[ "$1" =~ ^(10\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}/(1[2-9]|2[0-3])$ ]]; }
 
 apt_q () { DEBIAN_FRONTEND=noninteractive apt-get -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"; }
@@ -158,6 +165,89 @@ RELEASER_DIR=$RELEASER_DIR
 BACKUP_DIR=$BACKUP_DIR
 EOF
   )
+}
+
+# ---- Credenciais do Grafana pela plataforma (GET /releaser/telemetry no core), no lugar do pedido por e-mail.
+
+# Token do GitLab que o Releaser deste servidor já usa (o 'io' o grava no .env dele), se houver.
+releaser_token () {
+  [ -r "$RELEASER_DIR/.env" ] || return 0
+  sed -n 's/^GITLAB_TOKEN=//p' "$RELEASER_DIR/.env" | head -1 | tr -d "[:space:]\"'"
+}
+
+# Pede as credenciais com o token do GitLab de quem administra o servidor. A plataforma confere o token no GitLab,
+# exige Developer em algum projeto e registra o pedido. O token vai ao curl pela entrada padrão: não aparece na lista
+# de processos nem no log. Com HTTP 200, preenche LOKI_USER e LOKI_PASS; o código fica em TELEMETRY_HTTP.
+TELEMETRY_HTTP=000
+
+fetch_telemetry () {
+  local body out
+  body=$(mktemp)
+  TELEMETRY_HTTP=$(printf 'header = "Authorization: Bearer %s"\n' "$1" \
+    | curl -s -o "$body" --connect-timeout 5 --max-time 20 -w '%{http_code}' --config - \
+        --get --data-urlencode "server=$HOST" "$CORE_URL/releaser/telemetry" 2>> "$LOG")
+  TELEMETRY_HTTP=${TELEMETRY_HTTP:-000}
+
+  if [ "$TELEMETRY_HTTP" = 200 ]; then
+    out=$(python3 - "$body" << 'PY' 2> /dev/null
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(d["loki"]["username"])
+print(d["loki"]["password"])
+PY
+    ) || out=''
+    LOKI_USER=$(printf '%s\n' "$out" | sed -n 1p); LOKI_PASS=$(printf '%s\n' "$out" | sed -n 2p)
+    [ -n "$LOKI_USER" ] && [ -n "$LOKI_PASS" ] || { LOKI_USER=''; LOKI_PASS=''; TELEMETRY_HTTP='200 com resposta inválida'; }
+  fi
+
+  rm -f "$body"
+  [ "$TELEMETRY_HTTP" = 200 ]
+}
+
+# As credenciais do Grafana, na ordem: o token do ambiente (GITLAB_TOKEN), o token que o Releaser deste servidor já
+# usa, um token perguntado no terminal e, se a plataforma não responder ou a resposta for Enter, as credenciais digitadas.
+setup_telemetry () {
+  local token=$GITLAB_TOKEN source='' try
+
+  [ -n "$token" ] && source='GITLAB_TOKEN'
+  if [ -z "$token" ]; then token=$(releaser_token); [ -n "$token" ] && source="$RELEASER_DIR/.env"; fi
+
+  say "📈  Credenciais do Grafana do Embrapa I/O (logs no Loki e métricas no Prometheus):"
+
+  if [ -z "$token" ] && can_ask; then
+    say "    A plataforma as entrega a quem tem um token de acesso do GitLab com o escopo read_api e é ao menos Developer"
+    say "    de um projeto. Serve o mesmo token que o Releaser vai pedir depois; este script não o grava. Para gerar:"
+    say "    $GITLAB_URL/-/user_settings/personal_access_tokens (Enter sem token: digitar as credenciais)."
+  fi
+
+  for try in 1 2 3; do
+    if [ -z "$token" ]; then
+      can_ask || break
+      token=$(ask "Token do GitLab: " -s | tr -d '[:space:]')
+      [ -n "$token" ] || break
+    fi
+
+    if ! valid_token "$token"; then
+      say "    Token com formato inválido${source:+ (em $source)}."
+    elif fetch_telemetry "$token"; then
+      ok "Credenciais entregues pela plataforma${source:+ (token de $source)}"
+      return 0
+    else
+      case "$TELEMETRY_HTTP" in
+        401) say "    O GitLab recusou o token${source:+ de $source}: vencido, revogado ou sem o escopo read_api." ;;
+        403) say "    O dono do token${source:+ de $source} não é Developer de nenhum projeto da plataforma." ;;
+        *) say "    A plataforma não entregou as credenciais (HTTP $TELEMETRY_HTTP em $CORE_URL/releaser/telemetry)."; break ;;
+      esac
+    fi
+
+    token=''; source=''
+  done
+
+  can_ask || die "Sem as credenciais do Grafana e sem terminal para perguntar: informe GITLAB_TOKEN no ambiente, ou LOKI_USER e LOKI_PASS em $ENV_FILE."
+  say "    Informe então as credenciais (peça por e-mail a io@embrapa.br ou na sala Arquitetos de Soluções do Google Chat)."
+  LOKI_USER=$(ask "Usuário: " | tr -d '[:space:]')
+  [ -n "$LOKI_USER" ] && LOKI_PASS=$(ask "Senha: " -s)
+  [ -n "$LOKI_USER" ] && [ -n "$LOKI_PASS" ] || die "Sem as credenciais do Grafana, o servidor fica sem logs e métricas na plataforma. Para um laboratório, rode com IO_TEST=1."
 }
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -695,14 +785,9 @@ setup_ask () {
     say ""
   fi
 
-  # Credenciais do Grafana: as mesmas do driver de log do Docker e do Alloy. Pedidas à equipe da plataforma.
+  # Credenciais do Grafana: as mesmas do driver de log do Docker e do Alloy. Ficam só nesta VM.
   if { [ -z "$LOKI_USER" ] || [ -z "$LOKI_PASS" ]; } && [ "$IO_TEST" != 1 ]; then
-    can_ask || die "Sem terminal para perguntar: informe LOKI_USER e LOKI_PASS em $ENV_FILE ou no ambiente."
-    say "📈  Credenciais do Grafana do Embrapa I/O (logs no Loki e métricas no Prometheus):"
-    say "    Peça por e-mail a io@embrapa.br ou na sala Arquitetos de Soluções do Google Chat. Ficam só nesta VM."
-    LOKI_USER=$(ask "Usuário: " | tr -d '[:space:]')
-    [ -n "$LOKI_USER" ] && LOKI_PASS=$(ask "Senha: " -s)
-    [ -n "$LOKI_USER" ] && [ -n "$LOKI_PASS" ] || die "Sem as credenciais do Grafana, o servidor fica sem logs e métricas na plataforma. Para um laboratório, rode com IO_TEST=1."
+    setup_telemetry
     say ""
   fi
 
@@ -750,5 +835,5 @@ case "${1:-help}" in
   status) touch "$LOG" 2> /dev/null; cmd_status ;;
   repair) touch "$LOG" 2> /dev/null; cmd_repair ;;
   version) echo "$VERSION" ;;
-  *) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
