@@ -25,7 +25,10 @@
 #   GITLAB_TOKEN=glpat-…                token do GitLab (read_api) de quem administra o servidor: com ele a plataforma
 #                                       entrega as credenciais do Grafana. Só pelo ambiente: o script não o grava
 #   LOKI_USER e LOKI_PASS               credenciais do Grafana, para quem já as tem (dispensam o token)
-#   DOCKER_POOL=172.30.0.0/16           faixa de onde o Docker tira as redes das builds (uma /24 por rede)
+#   DOCKER_POOL=172.30.0.0/16           faixa de onde o Docker tira todas as redes, em /24: as das builds, a partir da
+#                                       primeira, e a da ponte padrão (docker0), que fica na última
+#   MOVE_BRIDGE=1                       no repair: leva a ponte padrão para a faixa mesmo com builds no ar (o Docker só
+#                                       troca a ponte com tudo parado: os contêineres param e voltam em segundos)
 #   RELEASER_DIR=/root/releaser         diretório de configuração do Releaser (montado em /data; mantenha em disco local)
 #   BACKUP_DIR=/root/backup             pasta dos backups de todas as builds (o 'io' pergunta por ela; aqui só é criada)
 #   RELEASER_VERSION=1.26.11-11         versão do Releaser a instalar (padrão: a mais nova publicada no Docker Hub)
@@ -40,7 +43,7 @@ if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
 
 set -uo pipefail
 
-VERSION=1.26.12-1
+VERSION=1.26.12-2
 
 ENV_FILE=/root/releaser.env
 # shellcheck disable=SC1090
@@ -55,6 +58,7 @@ RELEASER_DIR=${RELEASER_DIR:-/root/releaser}
 BACKUP_DIR=${BACKUP_DIR:-/root/backup}
 RELEASER_VERSION=${RELEASER_VERSION:-}
 IO_TEST=${IO_TEST:-0}
+MOVE_BRIDGE=${MOVE_BRIDGE:-0}
 
 LOKI_URL=https://loki.embrapa.io/loki/api/v1/push
 PROMETHEUS_URL=https://prometheus.embrapa.io/api/v1/write
@@ -140,6 +144,52 @@ docker_apt () { dpkg -s docker-ce > /dev/null 2>&1; }
 valid_host () { [[ "$1" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; }
 valid_token () { [[ "$1" =~ ^[A-Za-z0-9._-]{20,255}$ ]]; }
 valid_pool () { [[ "$1" =~ ^(10\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}/(1[2-9]|2[0-3])$ ]]; }
+
+# A ponte padrão do Docker (docker0) fica na última /24 da faixa (as redes das builds saem do começo). Sem isso ela
+# nasce em 172.17.0.0/16, e numa rede em que essa faixa tem rota (caso da Gado de Corte) a resposta ao contêiner sai
+# pela rota da Unidade: o contêiner do Releaser, que mora nessa ponte, fica sem DNS nem GitLab (s3.cnpgc, 01/12/2026).
+pool_bridge () { # pool_bridge [bip]: a sub-rede da ponte, ou o endereço dela para o daemon.json
+  python3 -c 'import ipaddress, sys
+last = ipaddress.ip_address(int(ipaddress.ip_network(sys.argv[1], strict=False).broadcast_address) & ~0xFF)
+print(f"{last + 1}/24" if sys.argv[2] == "bip" else f"{last}/24")' "$DOCKER_POOL" "${1:-subnet}"
+}
+
+bridge_subnet () { docker network inspect bridge --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2> /dev/null; }
+
+# As redes do Docker, uma por palavra: nome=sub-rede,sub-rede,
+docker_subnets () {
+  docker network ls -q 2> /dev/null | xargs -r docker network inspect --format '{{.Name}}={{range .IPAM.Config}}{{.Subnet}},{{end}}' 2> /dev/null | tr '\n' ' '
+}
+
+# Sobreposições de redes: lê do stdin as sub-redes a comparar (uma por palavra) e recebe as redes do Docker
+# (docker_subnets) e os nomes de rede a ignorar. Imprime os pares que se sobrepõem, ou nada.
+subnet_overlaps () {
+  python3 -c 'import ipaddress, sys
+others = []
+for word in sys.stdin.read().split():
+    try: others.append(ipaddress.ip_network(word, strict=False))
+    except ValueError: pass
+skip = sys.argv[2].split()
+found = []
+for item in sys.argv[1].split():
+    name, _, nets = item.partition("=")
+    if name in skip: continue
+    for n in filter(None, nets.split(",")):
+        try: net = ipaddress.ip_network(n, strict=False)
+        except ValueError: continue
+        if net.version != 4: continue
+        hit = next((o for o in others if o.version == 4 and o.prefixlen > 0 and o.overlaps(net)), None)
+        if hit: found.append(f"{name} {net} × {hit}")
+print("; ".join(found))' "$1" "${2:-}"
+}
+
+# Redes do Docker que se sobrepõem a uma rota do sistema que não é do próprio Docker (VPN, rotas estáticas da Unidade).
+docker_route_clash () {
+  ip -4 route | grep -vE 'dev (docker0|br-[0-9a-f]+|docker_gwbridge)' | awk '{print $1}' | subnet_overlaps "$(docker_subnets)"
+}
+
+# Outra rede do Docker que já ocupa a /24 reservada à ponte padrão (o daemon não subiria com a ponte ali).
+bridge_taken () { echo "$1" | subnet_overlaps "$(docker_subnets)" bridge; }
 
 apt_q () { DEBIAN_FRONTEND=noninteractive apt-get -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"; }
 
@@ -421,10 +471,10 @@ step_docker () {
   docker compose version
 }
 
-# O daemon.json do padrão: o atual (argumento) com o driver de log, as opções do Embrapa I/O e a faixa das redes por
-# cima. Sem credenciais do Loki (laboratório), o driver fica o json-file.
+# O daemon.json do padrão: o atual (primeiro argumento) com o driver de log, as opções do Embrapa I/O, a faixa das redes
+# e o endereço da ponte padrão (segundo argumento; vazio mantém o que houver) por cima. Sem credenciais do Loki (laboratório), o driver fica o json-file.
 daemon_json () {
-  LOKI_URL="$LOKI_URL" LOKI_USER="$LOKI_USER" LOKI_PASS="$LOKI_PASS" DOCKER_POOL="$DOCKER_POOL" python3 - "$1" << 'PY'
+  LOKI_URL="$LOKI_URL" LOKI_USER="$LOKI_USER" LOKI_PASS="$LOKI_PASS" DOCKER_POOL="$DOCKER_POOL" DOCKER_BIP="${2:-}" python3 - "$1" << 'PY'
 import json, os, sys, urllib.parse
 path = sys.argv[1]
 try:
@@ -435,6 +485,9 @@ cfg.update({"debug": False, "live-restore": True})
 # As redes das builds (uma por stack, criada pelo Releaser sem sub-rede) e as demais redes do Docker saem desta faixa,
 # em /24. Redes que já existem não mudam.
 cfg["default-address-pools"] = [{"base": os.environ["DOCKER_POOL"], "size": 24}]
+# A ponte padrão (docker0) dentro da faixa, e não em 172.17.0.0/16: é nela que o contêiner do Releaser mora.
+if os.environ.get("DOCKER_BIP"):
+    cfg["bip"] = os.environ["DOCKER_BIP"]
 user, password = os.environ["LOKI_USER"], os.environ["LOKI_PASS"]
 if user and password:
     u = urllib.parse.urlsplit(os.environ["LOKI_URL"])
@@ -460,17 +513,39 @@ step_loki () {
     docker plugin inspect loki > /dev/null 2>&1 || docker plugin install grafana/loki-docker-driver:latest --alias loki --grant-all-permissions
   fi
 
-  local f=/etc/docker/daemon.json tmp
-  tmp=$(mktemp)
-  daemon_json "$f" > "$tmp"
-  dockerd --validate --config-file "$tmp"
+  local f=/etc/docker/daemon.json tmp bridge bip taken changed=0 move=0 others=0 running=()
+  bridge=$(pool_bridge); bip=$(pool_bridge bip)
 
-  if ! cmp -s "$tmp" "$f"; then
-    install -m 600 "$tmp" "$f"
-    # live-restore: os contêineres continuam no ar durante o reinício do daemon.
-    systemctl restart docker
+  taken=$(bridge_taken "$bridge")
+  if [ -n "$taken" ]; then echo "A ponte padrão fica onde está: a sub-rede $bridge já é de outra rede do Docker ($taken)"; bip=''; fi
+
+  tmp=$(mktemp)
+  daemon_json "$f" "$bip" > "$tmp"
+  dockerd --validate --config-file "$tmp"
+  cmp -s "$tmp" "$f" || changed=1
+
+  # live-restore: os contêineres continuam no ar durante o reinício do daemon. A exceção é a troca do endereço da ponte
+  # padrão: com qualquer contêiner no ar, o daemon mantém a ponte antiga («updated network configuration will not take
+  # affect»). Se só o que mora na ponte está no ar (o contêiner do Releaser), ele para e volta em segundos. Com builds
+  # no ar, a troca espera um reinício do servidor ou um 'MOVE_BRIDGE=1 sh releaser.sh repair'.
+  if [ -n "$bip" ] && [ "$(bridge_subnet)" != "$bridge" ]; then
+    mapfile -t running < <(docker ps -q)
+    others=$(docker ps -q | grep -c -vxFf <(docker ps -q --filter network=bridge) || true)
+    if [ "$others" = 0 ] || [ "$MOVE_BRIDGE" = 1 ]; then
+      move=1
+      echo "Ponte padrão: de $(bridge_subnet) para $bridge (${#running[@]} contêiner(es) param e voltam)"
+    else
+      running=()
+      echo "Ponte padrão: continua em $(bridge_subnet), porque há $others contêiner(es) de builds no ar; vai para $bridge no próximo reinício do servidor ou com MOVE_BRIDGE=1"
+    fi
   fi
+
+  if [ "$move" = 1 ] && [ "${#running[@]}" -gt 0 ]; then docker stop "${running[@]}"; fi
+  if [ "$changed" = 1 ]; then install -m 600 "$tmp" "$f"; fi
   rm -f "$tmp"
+  if [ "$changed" = 1 ] || [ "$move" = 1 ]; then systemctl restart docker; fi
+  if [ "$move" = 1 ] && [ "${#running[@]}" -gt 0 ]; then docker start "${running[@]}"; fi
+  if [ "$move" = 1 ]; then [ "$(bridge_subnet)" = "$bridge" ]; fi
 
   if [ -n "$LOKI_USER" ] && [ -n "$LOKI_PASS" ]; then docker info --format '{{.LoggingDriver}}' | grep -qx loki; fi
   docker info --format '{{range .DefaultAddressPools}}{{.Base}}{{end}}' | grep -qx "$DOCKER_POOL"
@@ -715,6 +790,13 @@ cmd_status () {
   check "Docker do repositório oficial (sem snap)" bash -c "dpkg -s docker-ce > /dev/null && ! snap list docker > /dev/null 2>&1"
   check "Docker Compose" docker compose version
   check "Faixa das redes Docker ($DOCKER_POOL)" bash -c "docker info --format '{{range .DefaultAddressPools}}{{.Base}}{{end}}' | grep -qx '$DOCKER_POOL'"
+  local bridge current clash
+  bridge=$(pool_bridge 2>> "$LOG"); current=$(bridge_subnet)
+  if [ "$current" = "$bridge" ]; then ok "Ponte padrão do Docker (docker0) em $bridge"
+  else warn "Ponte padrão do Docker (docker0) em ${current:-?}, fora da faixa: o 'repair' a leva para $bridge (com builds no ar, só no próximo reinício do servidor ou com MOVE_BRIDGE=1)"; fi
+  clash=$(docker_route_clash 2>> "$LOG")
+  if [ -z "$clash" ]; then ok "Redes Docker sem conflito com as rotas do sistema"
+  else bad "Redes Docker em conflito com rotas do sistema ($clash): os contêineres dessas redes ficam sem resposta da rede"; STATUS_FAIL=1; fi
   if [ -n "$LOKI_USER" ]; then
     check "Driver de log loki" bash -c "docker info --format '{{.LoggingDriver}}' | grep -qx loki"
     check "Alloy ativo" systemctl is-active --quiet alloy
@@ -729,7 +811,8 @@ cmd_status () {
   check "Contêiner com $RELEASER_DIR em /data e o socket do Docker" bash -c "docker inspect --format '{{range .Mounts}}{{.Source}}:{{.Destination}} {{end}}' $CONTAINER | grep -q '$RELEASER_DIR:/data ' && docker inspect --format '{{range .Mounts}}{{.Source}}:{{.Destination}} {{end}}' $CONTAINER | grep -q '/var/run/docker.sock:/var/run/docker.sock'"
   check "Comando io no servidor" bash -c "test -x /usr/local/bin/io && grep -q 'Embrapa I/O Releaser host wrapper' /usr/local/bin/io"
   if [ -f "$RELEASER_DIR/.env" ]; then
-    check "Releaser configurado (io check)" docker exec "$CONTAINER" io check
+    # O 'io check' termina com código 0 mesmo quando acusa erro: vale o que ele escreve.
+    check "Releaser configurado e alcançando o GitLab (io check)" bash -c "out=\$(docker exec $CONTAINER io check 2>&1) && ! echo \"\$out\" | grep -qE '(^|[^A-Z])ERROR >|^Error!'"
   else
     warn "Releaser ainda sem configuração: rode 'io' para o assistente (token do GitLab, SMTP, pasta de backups)"
   fi
@@ -835,5 +918,5 @@ case "${1:-help}" in
   status) touch "$LOG" 2> /dev/null; cmd_status ;;
   repair) touch "$LOG" 2> /dev/null; cmd_repair ;;
   version) echo "$VERSION" ;;
-  *) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

@@ -45,7 +45,7 @@ O _script_ pergunta no terminal o nome do servidor (com domínio: vira o _hostna
 
 O que fica configurado, além do **Releaser** em `/root/releaser` (montado em `/data`) e da pasta de _backups_ `/root/backup`:
 
-- `/etc/docker/daemon.json` com o _driver_ de _log_ do Loki, `live-restore` e `default-address-pools` (`172.30.0.0/16`, uma `/24` por rede): a rede de cada _stack_ e as demais redes do Docker saem dessa faixa, sem conflitar com a VPN ou a rede da Unidade. Para outra faixa, `DOCKER_POOL=10.200.0.0/16 sh /root/releaser.sh setup`;
+- `/etc/docker/daemon.json` com o _driver_ de _log_ do Loki, `live-restore` e `default-address-pools` (`172.30.0.0/16`, uma `/24` por rede): a rede de cada _stack_ e as demais redes do Docker saem dessa faixa, sem conflitar com a VPN ou a rede da Unidade. A ponte padrão do Docker (`docker0`, onde fica o _container_ do **Releaser**) vai para a última `/24` da faixa (`bip`), no lugar da `172.17.0.0/16` de fábrica: numa rede em que a `172.17` tem rota, o _container_ ficaria sem DNS e sem acesso ao GitLab. Para outra faixa, `DOCKER_POOL=10.200.0.0/16 sh /root/releaser.sh setup`. Num servidor que já tem _builds_ no ar, o Docker só troca a ponte com tudo parado: o `repair` deixa a troca para o próximo reinício do servidor, ou a faz na hora com `MOVE_BRIDGE=1 sh /root/releaser.sh repair` (os _containers_ param e voltam em segundos). O `status` acusa rede do Docker que se sobreponha a uma rota do sistema;
 - `sysctl` com a reserva das portas `49152–65535`, para uma conexão de saída não ocupar a porta publicada de uma _build_;
 - limpeza diária do _cache_ e das imagens sem uso, `logrotate` e atualizações automáticas só de segurança, sem reinício e com o Docker retido.
 
