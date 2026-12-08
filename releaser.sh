@@ -43,7 +43,7 @@ if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
 
 set -uo pipefail
 
-VERSION=1.26.12-3
+VERSION=1.26.12-4
 
 ENV_FILE=/root/releaser.env
 # shellcheck disable=SC1090
@@ -521,10 +521,15 @@ if user and password:
     cfg["log-opts"] = {
         "loki-url": f"{u.scheme}://{auth}@{u.netloc}{u.path}",
         "loki-external-labels": "container_name={{.Name}},job=docker",
-        "loki-batch-size": "1048576", "loki-batch-wait": "1s", "loki-retries": "5",
-        "loki-min-backoff": "500ms", "loki-max-backoff": "5s", "loki-timeout": "10s",
+        # Espera curta (2 tentativas de 1 s, no máximo 800 ms entre elas): ao parar um contêiner, o Docker espera o
+        # driver entregar o que falta. Com o Loki fora do ar, os valores antigos (5 tentativas de 10 s) seguravam a
+        # parada por mais de um minuto, até o deploy falhar com «tried to kill container, but did not receive an exit
+        # event» (log.embrapa.io, 08/12/2026). São os valores que a documentação do driver recomenda; o keep-file
+        # mantém os logs também em arquivo no servidor (docker logs), para quando o Loki não responde.
+        "loki-batch-size": "1048576", "loki-batch-wait": "1s", "loki-retries": "2",
+        "loki-min-backoff": "500ms", "loki-max-backoff": "800ms", "loki-timeout": "1s",
         "mode": "non-blocking", "max-buffer-size": "4m",
-        "keep-file": "false", "max-size": "10m", "max-file": "3",
+        "keep-file": "true", "max-size": "10m", "max-file": "3",
     }
 else:
     cfg["log-driver"] = "json-file"
@@ -787,6 +792,14 @@ check () { # check rótulo comando…
   if ( "$@" ) >> "$LOG" 2>&1; then ok "$label"; else bad "$label"; STATUS_FAIL=1; fi
 }
 
+# O daemon.json já tem a espera curta do driver de log (loki-retries 2, loki-timeout 1s, keep-file)? Ver daemon_json.
+short_log_wait () {
+  python3 -c 'import json, sys
+o = json.load(open("/etc/docker/daemon.json")).get("log-opts") or {}
+want = ("2", "1s", "800ms", "true")
+sys.exit(0 if (o.get("loki-retries"), o.get("loki-timeout"), o.get("loki-max-backoff"), o.get("keep-file")) == want else 1)' 2> /dev/null
+}
+
 # As credenciais do Grafana desta VM: as do daemon.json (o setup as pôs lá), senão as do releaser.env.
 load_creds () {
   local out
@@ -824,6 +837,8 @@ cmd_status () {
   else bad "Redes Docker em conflito com rotas do sistema ($clash): os contêineres dessas redes ficam sem resposta da rede"; STATUS_FAIL=1; fi
   if [ -n "$LOKI_USER" ]; then
     check "Driver de log loki" bash -c "docker info --format '{{.LoggingDriver}}' | grep -qx loki"
+    if short_log_wait; then ok "Driver de log com espera curta (o Loki fora do ar não segura a parada dos contêineres)"
+    else warn "Driver de log com a espera antiga (com o Loki fora do ar, a parada de cada contêiner pode levar mais de um minuto): o 'repair' ajusta o daemon.json; vale para os contêineres criados depois dele"; fi
     check "Alloy ativo" systemctl is-active --quiet alloy
     check "Alloy mandando ao Embrapa I/O" grep -q 'gerado pelo releaser.sh' /etc/alloy/config.alloy
   else

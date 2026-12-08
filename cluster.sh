@@ -40,7 +40,7 @@ if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
 
 set -uo pipefail
 
-VERSION=1.26.11-17
+VERSION=1.26.12-1
 
 [ -f /root/cluster.env ] && . /root/cluster.env
 
@@ -472,10 +472,15 @@ cfg.update({
     "log-opts": {
         "loki-url": f"{u.scheme}://{auth}@{u.netloc}{u.path}",
         "loki-external-labels": "container_name={{.Name}},job=docker",
-        "loki-batch-size": "1048576", "loki-batch-wait": "1s", "loki-retries": "5",
-        "loki-min-backoff": "500ms", "loki-max-backoff": "5s", "loki-timeout": "10s",
+        # Espera curta (2 tentativas de 1 s, no máximo 800 ms entre elas): ao parar um contêiner, o Docker espera o
+        # driver entregar o que falta. Com o Loki fora do ar, os valores antigos (5 tentativas de 10 s) seguravam a
+        # parada por mais de um minuto, até o deploy falhar com «tried to kill container, but did not receive an exit
+        # event» (log.embrapa.io, 08/12/2026). São os valores que a documentação do driver recomenda; o keep-file
+        # mantém os logs também em arquivo no servidor (docker logs), para quando o Loki não responde.
+        "loki-batch-size": "1048576", "loki-batch-wait": "1s", "loki-retries": "2",
+        "loki-min-backoff": "500ms", "loki-max-backoff": "800ms", "loki-timeout": "1s",
         "mode": "non-blocking", "max-buffer-size": "4m",
-        "keep-file": "false", "max-size": "10m", "max-file": "3",
+        "keep-file": "true", "max-size": "10m", "max-file": "3",
     },
 })
 print(json.dumps(cfg, indent=2))

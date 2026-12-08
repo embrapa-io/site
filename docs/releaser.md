@@ -46,6 +46,7 @@ O _script_ pergunta no terminal o nome do servidor (com domínio: vira o _hostna
 O que fica configurado, além do **Releaser** em `/root/releaser` (montado em `/data`) e da pasta de _backups_ `/root/backup`:
 
 - `/etc/docker/daemon.json` com o _driver_ de _log_ do Loki, `live-restore` e `default-address-pools` (`172.30.0.0/16`, uma `/24` por rede): a rede de cada _stack_ e as demais redes do Docker saem dessa faixa, sem conflitar com a VPN ou a rede da Unidade. A ponte padrão do Docker (`docker0`, onde fica o _container_ do **Releaser**) vai para a última `/24` da faixa (`bip`), no lugar da `172.17.0.0/16` de fábrica: numa rede em que a `172.17` tem rota, o _container_ ficaria sem DNS e sem acesso ao GitLab. Para outra faixa, `DOCKER_POOL=10.200.0.0/16 sh /root/releaser.sh setup`. Num servidor que já tem _builds_ no ar, o Docker só troca a ponte com tudo parado: o `repair` deixa a troca para o próximo reinício do servidor, ou a faz na hora com `MOVE_BRIDGE=1 sh /root/releaser.sh repair` (os _containers_ param e voltam em segundos). O `status` acusa rede do Docker que se sobreponha a uma rota do sistema;
+- o _driver_ de _log_ com **espera curta** (`loki-retries` `2`, `loki-timeout` `1s`, `loki-max-backoff` `800ms` e `keep-file`), para o Loki fora do ar não segurar a parada dos _containers_ nem derrubar um _deploy_ (veja [abaixo](#loki)). Servidor preparado por uma versão anterior à `1.26.12-4` do _script_ tem a espera antiga, de mais de um minuto: o `status` avisa, e basta baixar o _script_ de novo e rodar `sh /root/releaser.sh repair`. O `repair` reinicia o Docker (com o `live-restore`, os _containers_ continuam no ar), e os valores novos valem para os _containers_ criados depois dele, ou seja, a partir do próximo _deploy_ de cada _build_;
 - `sysctl` com a reserva das portas `49152–65535`, para uma conexão de saída não ocupar a porta publicada de uma _build_;
 - limpeza diária do _cache_ e das imagens sem uso, `logrotate` e atualizações automáticas só de segurança, sem reinício e com o Docker retido;
 - num servidor com GPU da NVIDIA, o _driver_ e o _kernel_ retidos (`apt-mark hold` e fora das atualizações automáticas): a biblioteca nova com o módulo antigo ainda carregado impede todo _container_ com GPU de subir até o servidor reiniciar. Atualize os dois numa janela, com `apt-mark unhold`, a atualização e o reinício em seguida.
@@ -132,13 +133,13 @@ Uma vez que o plugin esteja instalado no Docker, edite o arquivo `/etc/docker/da
     "loki-external-labels": "container_name={{.Name}},job=docker",
     "loki-batch-size": "1048576",
     "loki-batch-wait": "1s",
-    "loki-retries": "5",
+    "loki-retries": "2",
     "loki-min-backoff": "500ms",
-    "loki-max-backoff": "5s",
-    "loki-timeout": "10s",
+    "loki-max-backoff": "800ms",
+    "loki-timeout": "1s",
     "mode": "non-blocking",
     "max-buffer-size": "4m",
-    "keep-file": "false",
+    "keep-file": "true",
     "max-size": "10m",
     "max-file": "3"
   }
@@ -147,6 +148,8 @@ Uma vez que o plugin esteja instalado no Docker, edite o arquivo `/etc/docker/da
 {% endraw %}
 
 O parâmetro `mode` com valor `non-blocking` desacopla os containers do envio de _logs_: quando o _buffer_ (de tamanho `max-buffer-size`) enche — por exemplo, se o Loki estiver lento ou indisponível —, as mensagens excedentes são **descartadas** ao invés de bloquear o container. Isso evita que eventuais problemas no _logging_ afetem a execução das aplicações.
+
+Os parâmetros `loki-retries`, `loki-timeout` e `loki-max-backoff` limitam a espera na **parada** do _container_: ao parar, o Docker aguarda o _driver_ entregar os _logs_ que faltam, e com o Loki indisponível uma espera longa (como `5` tentativas de `10s`) segura a parada por mais de um minuto, a ponto de o _deploy_ falhar com `tried to kill container, but did not receive an exit event`. Com `2` tentativas de `1s`, a espera fica em poucos segundos. São os valores que a [documentação do _driver_](https://grafana.com/docs/loki/latest/send-data/docker-driver/#known-issue-deadlocked-docker-daemon) recomenda. O `keep-file` mantém os _logs_ também em arquivo no servidor (`max-size` e `max-file` limitam o espaço), de modo que o `docker logs` funciona e nada se perde enquanto o Loki não responde. Esses parâmetros valem para os _containers_ criados depois da mudança: os que já estão no ar só os recebem ao serem recriados (no próximo _deploy_).
 
 > **Atenção!** Os valores de `username` e `password` para a linha acima são entregues pela plataforma a quem tem um _token_ de acesso do GitLab com o escopo `read_api` e é ao menos _Developer_ de um projeto: o [`releaser.sh`](#server) os obtém sozinho, e a rota é `GET https://core.embrapa.io/releaser/telemetry`, com o cabeçalho `Authorization: Bearer <token>`. Essas credenciais só servem para enviar _logs_ e métricas; não leem nada. Na falta do _token_, peça-as à equipe da plataforma por [e-mail](mailto:io@embrapa.br) ou pela [sala Arquitetos de Soluções no Google Chat](https://chat.google.com/room/AAAA853zctw?cls=11).
 

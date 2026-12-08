@@ -231,13 +231,13 @@ Uma vez que o plugin esteja instalado no Docker, edite o arquivo `/etc/docker/da
     "loki-external-labels": "container_name={{.Name}},job=docker",
     "loki-batch-size": "1048576",
     "loki-batch-wait": "1s",
-    "loki-retries": "5",
+    "loki-retries": "2",
     "loki-min-backoff": "500ms",
-    "loki-max-backoff": "5s",
-    "loki-timeout": "10s",
+    "loki-max-backoff": "800ms",
+    "loki-timeout": "1s",
     "mode": "non-blocking",
     "max-buffer-size": "4m",
-    "keep-file": "false",
+    "keep-file": "true",
     "max-size": "10m",
     "max-file": "3"
   }
@@ -246,6 +246,8 @@ Uma vez que o plugin esteja instalado no Docker, edite o arquivo `/etc/docker/da
 {% endraw %}
 
 O parâmetro `mode` com valor `non-blocking` desacopla os containers do envio de _logs_: quando o _buffer_ (de tamanho `max-buffer-size`) enche — por exemplo, se o Loki estiver lento ou indisponível —, as mensagens excedentes são **descartadas** ao invés de bloquear o container. Isso evita que eventuais problemas no _logging_ afetem a execução das aplicações.
+
+Os parâmetros `loki-retries`, `loki-timeout` e `loki-max-backoff` limitam a espera na **parada** do _container_: ao parar, o Docker aguarda o _driver_ entregar os _logs_ que faltam, e com o Loki indisponível uma espera longa (como `5` tentativas de `10s`) segura a parada por mais de um minuto, a ponto de o _deploy_ falhar com `tried to kill container, but did not receive an exit event`. Com `2` tentativas de `1s`, a espera fica em poucos segundos. São os valores que a [documentação do _driver_](https://grafana.com/docs/loki/latest/send-data/docker-driver/#known-issue-deadlocked-docker-daemon) recomenda. O `keep-file` mantém os _logs_ também em arquivo no servidor (`max-size` e `max-file` limitam o espaço), de modo que o `docker logs` funciona e nada se perde enquanto o Loki não responde. Esses parâmetros valem para os _containers_ criados depois da mudança: os que já estão no ar só os recebem ao serem recriados (no próximo _deploy_).
 
 > **Atenção!** Os valores de `username` e `password` para a linha acima devem ser solicitados à equipe da plataforma por [e-mail](mailto:io@embrapa.br) ou pela [sala Arquitetos de Soluções no Google Chat](https://chat.google.com/room/AAAA853zctw?cls=11).
 
