@@ -36,6 +36,8 @@ Os _clusters_ de _deploy_ de _builds_ podem estar em qualquer local (em Unidades
 
 > **Atenção!** A escolha do _cluster_ depende do estágio da _build_ e do nível de serviço da infraestrutura: use o catálogo de _clusters_ compartilhados para _alpha_ e _beta_ e uma máquina dedicada, operada pelo Releaser, para _release_. Os critérios estão no capítulo sobre [hospedagem de aplicações]({{ site.baseurl }}/docs/delivery).
 
+Se a aplicação usa modelos de IA dos [GPU Servers]({{ site.baseurl }}/resources/gpus) da Embrapa, escolha um _cluster_ que alcance o servidor desejado: eles só respondem a requisições dos _clusters_ indicados no catálogo. Como consumir os modelos está em [GPU Servers]({{ site.baseurl }}/docs/gpu).
+
 ![Escolha do cluster de deploy da build]({{ site.baseurl }}/assets/img/build/03.png)
 
 ### Passo 3: _Volumes_ {#volumes}

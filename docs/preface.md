@@ -67,6 +67,7 @@ Para quem mantém a plataforma ou estende o que ela oferece: modelos, servidores
 - [_Cluster_: configurando e disponibilizando um servidor]({{ site.baseurl }}/docs/cluster)
 - [Releaser: _deploy_ de _builds_ em servidores externos à plataforma]({{ site.baseurl }}/docs/releaser)
 - [Backup S3: cópia dos _backups_ em nuvem e _restore_ a partir do _bucket_]({{ site.baseurl }}/docs/s3)
+- [GPU Servers: usando os modelos de IA nas aplicações]({{ site.baseurl }}/docs/gpu)
 - [MCP Servers: conectando agentes de IA à plataforma]({{ site.baseurl }}/docs/mcp)
 - [Alice: a agente de IA da plataforma, em _plugins_ do Claude Code]({{ site.baseurl }}/docs/alice)
 - [Spec-Driven Development: programação assistida por IA com o BMAD Method]({{ site.baseurl }}/docs/bmad)
