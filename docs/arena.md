@@ -102,14 +102,22 @@ Um ponto relevante também é que o limite de _tokens_ é definido pela ferramen
 
 Os campos de integração ("**URL Base da API**", "**API Key**" e "**Modelo**") serão definidas conforme o provedor utilizado. Alguns exemplos de provedores que podem ser acessados são:
 
+#### GPU Servers da Embrapa
+
+Os [GPU Servers]({{ site.baseurl }}/docs/gpu) da plataforma servem modelos abertos por uma API compatível com a da OpenAI, sem chave. Podem ser utilizados desde que o servidor esteja acessível a partir do _host_ `hub.arena.embrapa.io`, com as seguintes configurações:
+
+- **URL Base da API:** `http://<servidor>/v1`, com o endereço do servidor (veja [Endereços]({{ site.baseurl }}/docs/gpu#endpoints) e o [catálogo]({{ site.baseurl }}/resources/gpus)).
+- **API Key:** Pode ficar vazia, porque o servidor não a confere.
+- **Modelo:** Pode ser selecionado a partir da lista que é carregada.
+
+> **Atenção!** O antigo _GPU Server_ do _data center_ da GTI na Embrapa Sede (`http://llm.nuvem.ti.embrapa.br:11434/v1`) **não serve mais modelos**: a máquina passou a hospedar outro serviço. Quem ainda tem esse endereço configurado precisa trocá-lo pelo de um dos GPU Servers do catálogo.
+
 #### Ollama
 
-O [Ollama](https://ollama.com) fornece [compatibilidade experimental com partes do API OpenAI](https://docs.ollama.com/openai). Pode ser utilizado com qualquer instância do Ollama interna ou externa à Embrapa, que esteja acessível a partir do _host_ `hub.arena.embrapa.io`. Por exemplo, para utilizar com o _GPU Server_ do _data center_ da GTI na Embrapa Sede, é possível utilizar as seguintes configurações:
+O [Ollama](https://ollama.com) fornece [compatibilidade experimental com partes do API OpenAI](https://docs.ollama.com/openai). Pode ser utilizado com qualquer instância do Ollama, interna ou externa à Embrapa, que esteja acessível a partir do _host_ `hub.arena.embrapa.io`:
 
-- **URL Base da API:** `http://llm.nuvem.ti.embrapa.br:11434/v1`
-- **Modelo:** Pode ser selecionado a partir da lista que é carregada, conforme pode ser vista abaixo.
-
-![Configuração do Ollama]({{ site.baseurl }}/assets/img/arena/20250929091602.png){: width="60%" .img-center }
+- **URL Base da API:** `http://<servidor>:11434/v1`, com o endereço da instância do Ollama.
+- **Modelo:** Pode ser selecionado a partir da lista que é carregada.
 
 #### Open Router
 
