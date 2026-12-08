@@ -43,7 +43,7 @@ if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
 
 set -uo pipefail
 
-VERSION=1.26.12-2
+VERSION=1.26.12-3
 
 ENV_FILE=/root/releaser.env
 # shellcheck disable=SC1090
@@ -409,6 +409,24 @@ apply_hostname () {
   fi
 }
 
+# Servidor com GPU da NVIDIA (driver carregado). O setup e o unattended-upgrades não atualizam o driver nem o kernel
+# dele: em 07/12/2026 o dist-upgrade do setup levou a biblioteca da NVIDIA de 595.71 para 595.112 com o módulo 595.71
+# carregado, e nenhum contêiner com GPU subia mais («Driver/library version mismatch») até reiniciar. Atualizar o driver
+# fica para quem administra, numa janela com reinício.
+GPU_PACKAGES='nvidia- libnvidia- linux-modules-nvidia- linux-objects-nvidia- linux-signatures-nvidia- linux-generic linux-image- linux-headers- linux-modules-'
+gpu_host () { [ -e /proc/driver/nvidia/version ]; }
+
+hold_gpu_packages () {
+  gpu_host || return 0
+  local pattern pkgs
+  pattern="^($(echo $GPU_PACKAGES | sed 's/ /|/g'))"
+  pkgs=$(dpkg-query -W -f='${Package} ${db:Status-Abbrev}\n' 2> /dev/null | awk '$2 ~ /^ii/ {print $1}' | grep -E "$pattern" || true)
+  [ -n "$pkgs" ] || return 0
+  # shellcheck disable=SC2086
+  apt-mark hold $pkgs > /dev/null
+  echo "GPU da NVIDIA: driver e kernel retidos ($(echo "$pkgs" | wc -l) pacotes); atualize numa janela com reinício"
+}
+
 apply_dirs () {
   install -d -m 700 "$RELEASER_DIR"
   install -d -m 700 "$BACKUP_DIR"
@@ -436,6 +454,12 @@ Unattended-Upgrade::Origins-Pattern { "origin=Ubuntu,archive=${distro_codename}-
 Unattended-Upgrade::Package-Blacklist { "docker-ce"; "docker-ce-cli"; "docker-ce-rootless-extras"; "containerd.io"; "docker-buildx-plugin"; "docker-compose-plugin"; };
 Unattended-Upgrade::Automatic-Reboot "false";
 EOF
+  hold_gpu_packages
+  if gpu_host; then
+    # Com GPU, nem o driver da NVIDIA nem o kernel mudam sozinhos: a biblioteca nova com o módulo antigo carregado
+    # impede todo contêiner com GPU de subir até reiniciar (hp-gpu01 e hp-gpu02, 07/12/2026).
+    echo "Unattended-Upgrade::Package-Blacklist { $(printf '"%s"; ' $GPU_PACKAGES)};" >> /etc/apt/apt.conf.d/52embrapa-io-unattended
+  fi
   cat > /etc/apt/apt.conf.d/20auto-upgrades << 'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
@@ -444,6 +468,7 @@ EOF
 
 step_system () {
   apt_q update
+  hold_gpu_packages
   apt_q upgrade
   apt_q dist-upgrade
   apt_q install ca-certificates curl gnupg python3 cron logrotate unattended-upgrades
@@ -818,6 +843,10 @@ cmd_status () {
   fi
   check "CRON de limpeza" bash -c 'test "$(stat -c %a /etc/cron.d/embrapa-io-cleanup 2> /dev/null)" = 644'
   check "unattended-upgrades (só segurança, Docker retido)" grep -q docker-ce /etc/apt/apt.conf.d/52embrapa-io-unattended
+  if gpu_host; then
+    check "GPU da NVIDIA: driver e kernel retidos (apt-mark hold, unattended-upgrades)" bash -c "apt-mark showhold | grep -q '^libnvidia-' && grep -q 'libnvidia-' /etc/apt/apt.conf.d/52embrapa-io-unattended"
+    check "GPU da NVIDIA: biblioteca e módulo do kernel na mesma versão" bash -c "nvidia-smi > /dev/null 2>&1"
+  fi
   say ""
   if [ "$STATUS_FAIL" = 0 ]; then say "Tudo certo."; else say "Há itens com problema (detalhes em $LOG). O 'repair' corrige os ajustes de sistema."; fi
   return $STATUS_FAIL
