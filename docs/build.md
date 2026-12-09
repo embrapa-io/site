@@ -71,15 +71,13 @@ Quando é realizado o _deploy_ da _build_, o autômato de _deploy_ checa as port
 
 > **Atenção!** Apesar de possível, não é indicado expor portas de serviços internos ao _container_, pois isto pode trazer riscos à segurança da aplicação.
 
-Neste passo é possível atribuir à aplicação URLs mais "amigáveis", com certificado SSL e semanticamente aderentes à sua finalidade. Há três formas de fazer isso:
+Neste passo é possível atribuir à aplicação URLs mais "amigáveis", com certificado SSL e semanticamente aderentes à sua finalidade. Há duas formas de fazer isso:
 
 - **Subdomínio Auto-Gerado:** Todo _cluster_ na plataforma **Embrapa I/O** possui, para cada estágio, uma coleção de domínios pré-configurados. Estes domínios têm por finalidade agregar valor semântico às URLs em que as aplicações são expostas. Por exemplo, no _cluster_ `cluster.cnpgc.embrapa.br` poderíamos ter o subdomínio `api.cnpgc.embrapa.br` pré-configurado. Caso esteja fazendo a configuração de uma aplicação denominada, por exemplo, "**pasto-certo/backend**", que é a API do aplicativo Pasto Certo, o usuário poderia configurar uma URL `https://pasto-certo.api.cnpgc.embrapa.br` associada à porta exposta na aplicação. É importante ressaltar que os subdomínios são configurados em cada _cluster_ para cada estágio, então um subdomínio disponível para as _builds_ em estágio de _release_ não estará disponível para os demais estágios (_alpha_ e _beta_). Os subdomínios são [configurados pela equipe mantenedora do _cluster_]({{ site.baseurl }}/docs/cluster).
 
 - **URL Externa (_alias_):** Adicionalmente, é possível aos usuários configurarem seus próprios subdomínios em domínios de sua propriedade e apontá-los para as portas expostas da _build_. Para isso, basta ao usuário configurar um ```CNAME``` no DNS do domínio apontando para o host ```router.embrapa.io```. A plataforma irá então gerar os certificados SSL necessários e realizar as configurações para o roteamento do tráfego. Esta configuração é particularmente útil para vincular subdomínios da instituição, empresa ou Unidade da Embrapa em que atua aos apps criados na plataforma **Embrapa I/O**. Por exemplo, caso esteja na Embrapa Rondônia, poderia configurar no DNS um _wildcard subdomain_ (registro do tipo `A`) com nome `*.app.cpafro.embrapa.br` apontando para o IP do servidor de roteamento (`200.202.148.38`). Agora, basta declarar neste campo um subdomínio com qualquer prefixo (p.e., `arbopasto.app.cpafro.embrapa.br`) que a plataforma irá atribuir os certificados e realizar a configuraçãom de roteamento de tráfego de forma automática.
 
-- **Subpasta Auto-Gerada:** Os subdomínios pré-conigurados no _cluster_ podem ser utilizados também para mapear as portas das aplicações em subpastas (_subpaths_). Assim, como no exemplo acima, caso esteja fazendo a configuração de uma aplicação denominada "**pasto-certo/backend**", que é a API do aplicativo Pasto Certo, o usuário poderia configurar uma URL `https://api.cnpgc.embrapa.br/pasto-certo` associada à porta exposta na aplicação.
-
-> **Atenção!** É necessário ter cuidado ao utilizar subpastas (_subpaths_), pois muitas vezes as aplicações referenciam recursos por meio de caminhos absolutos. Assim, a importação de um JS ou CSS a partir do "/", por exemplo, não irá funcionar de forma automática, precisando ser configurado um `BASE_URL`. Se possível, <u>evite utilizar este tipo de URL par expor suas aplicações</u>.
+> **Atenção!** A **Subpasta Auto-Gerada** (_subpath_), que mapeava a porta da aplicação numa pasta de um subdomínio do _cluster_ (p.e., `https://api.cnpgc.embrapa.br/pasto-certo`), foi **descontinuada** em novembro de 2026 e não pode mais ser criada. As que já existiam continuam funcionando e aparecem neste passo apenas para serem mantidas ou desligadas. Se a sua aplicação ainda usa uma, troque-a por um subdomínio assim que possível: nesse tipo de URL a aplicação precisa de um `BASE_URL` para achar seus próprios recursos, e os parâmetros depois do `?` não chegam a ela.
 
 ![Configurando as URLs da build]({{ site.baseurl }}/assets/img/build/07.png)
 
@@ -87,7 +85,19 @@ No exemplo acima, a aplicação que está implantada no _cluster_ `cluster.embra
 
 - https://pasto-certo.sandbox.embrapa.io;
 - https://sandbox.pastocerto.com; e
-- https://sandbox.embrapa.io/pasto-certo.
+- https://sandbox.embrapa.io/pasto-certo (uma subpasta, de quando o recurso ainda podia ser criado).
+
+#### Limites do roteador {#router-limits}
+
+As URLs configuradas neste passo são atendidas pelo roteador da plataforma, que aplica os mesmos limites a todas as aplicações:
+
+- **Tamanho da requisição:** até **100 MB** por requisição (envio de arquivos, importações, chamadas de API). Acima disso o roteador responde `413 Request Entity Too Large` e a requisição não chega à aplicação. Se a aplicação tiver um limite próprio menor, é ele que vale.
+
+- **Tempo de resposta:** se a aplicação passar **5 minutos** sem enviar nenhum dado da resposta, o roteador encerra a requisição com `504 Gateway Time-out`.
+
+- **Respostas em fluxo** (_Server-Sent Events_, MCP por _Streamable HTTP_, texto gerado por LLM): para que cada trecho chegue ao cliente assim que é produzido, a aplicação deve incluir na resposta o cabeçalho `X-Accel-Buffering: no`. Sem ele, clientes em HTTP/1.1 só recebem a resposta quando ela termina. Se houver um _proxy_ **nginx** dentro da própria aplicação, é ele quem deve acrescentar o cabeçalho (`add_header X-Accel-Buffering no always;`), pois o nginx não repassa o que recebe do serviço de trás.
+
+O acesso direto pela porta do _cluster_ não passa pelo roteador e, portanto, não está sujeito a esses limites.
 
 ### Passo 6: _Validate_ {#validate}
 
