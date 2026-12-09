@@ -95,7 +95,7 @@ As URLs configuradas neste passo são atendidas pelo roteador da plataforma, que
 
 - **Tempo de resposta:** se a aplicação passar **5 minutos** sem enviar nenhum dado da resposta, o roteador encerra a requisição com `504 Gateway Time-out`.
 
-- **Respostas em fluxo** (_Server-Sent Events_, MCP por _Streamable HTTP_, texto gerado por LLM): para que cada trecho chegue ao cliente assim que é produzido, a aplicação deve incluir na resposta o cabeçalho `X-Accel-Buffering: no`. Sem ele, clientes em HTTP/1.1 só recebem a resposta quando ela termina. Se houver um _proxy_ **nginx** dentro da própria aplicação, é ele quem deve acrescentar o cabeçalho (`add_header X-Accel-Buffering no always;`), pois o nginx não repassa o que recebe do serviço de trás.
+- **Respostas em fluxo** (_Server-Sent Events_, MCP por _Streamable HTTP_, texto gerado por LLM): para que cada trecho chegue ao cliente assim que é produzido, a aplicação deve incluir na resposta o cabeçalho `X-Accel-Buffering: no`. Sem ele, clientes em HTTP/1.1 só recebem a resposta em blocos grandes (de cerca de 16 KB) ou quando ela termina, e um fluxo que fica aberto à espera de eventos, como o do MCP por SSE, pode não entregar nada. Se houver um _proxy_ **nginx** dentro da própria aplicação, é ele quem deve acrescentar o cabeçalho (`add_header X-Accel-Buffering no always;`), pois o nginx não repassa o que recebe do serviço de trás.
 
 O acesso direto pela porta do _cluster_ não passa pelo roteador e, portanto, não está sujeito a esses limites.
 
