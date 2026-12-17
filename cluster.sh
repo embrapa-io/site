@@ -41,7 +41,7 @@ if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
 
 set -uo pipefail
 
-VERSION=1.26.12-2
+VERSION=1.26.12-3
 
 [ -f /root/cluster.env ] && . /root/cluster.env
 
@@ -910,6 +910,9 @@ dockerhub_logged () {
 
 STATUS_FAIL=0
 
+alloy_sending () { ! journalctl -u alloy --since '-10 min' --no-pager 2> /dev/null | grep -E 'error tailing WAL|no space left on device'; }
+root_has_room () { [ "$(df --output=pcent / | tail -1 | tr -dc 0-9)" -le 85 ]; }
+
 check () { # check rótulo comando…
   local label=$1; shift
   if ( "$@" ) >> "$LOG" 2>&1; then ok "$label"; else bad "$label"; STATUS_FAIL=1; fi
@@ -941,6 +944,9 @@ cmd_status () {
   check "Chave da plataforma restrita ao core" bash -c "grep -q '^from=\"' /home/io/.ssh/authorized_keys && grep -q ' embrapa.io\$' /home/io/.ssh/authorized_keys"
   check "Driver de log loki" bash -c "docker info --format '{{.LoggingDriver}}' | grep -qx loki"
   check "Alloy ativo" systemctl is-active --quiet alloy
+  # Com a raiz cheia, o envio de métricas trava e não volta sozinho, e o serviço continua «ativo» (hub.agro.rocks, 17/12/2026).
+  check "Alloy sem erro de envio (senão: systemctl restart alloy)" alloy_sending
+  check "Disco do sistema com folga (15% livres)" root_has_room
   check "Alloy mandando ao Embrapa I/O" grep -q 'gerado pelo cluster.sh' /etc/alloy/config.alloy
   check "Docker Hub: credencial do io" dockerhub_logged
   check "Certificado do host" bash -c "openssl x509 -checkend 604800 -noout -in /etc/letsencrypt/live/$host/fullchain.pem"
