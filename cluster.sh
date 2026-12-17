@@ -10,6 +10,7 @@
 #   sh /root/cluster.sh setup <token>     # verificação prévia, espera a confirmação na Dashboard e instala
 #   sh /root/cluster.sh status            # confere a instalação, sem mudar nada
 #   sh /root/cluster.sh repair            # reaplica os ajustes idempotentes (sysctl, sudo, sudoers, CRON…) e confere
+#   sh /root/cluster.sh docker-disk       # imagens e camadas do Docker no disco de dados: diagnostica (--apply move)
 #
 # O setup é idempotente: se falhar ou o token expirar, gere outro na Dashboard e rode de novo.
 #
@@ -40,7 +41,7 @@ if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
 
 set -uo pipefail
 
-VERSION=1.26.12-1
+VERSION=1.26.12-2
 
 [ -f /root/cluster.env ] && . /root/cluster.env
 
@@ -434,6 +435,8 @@ step_docker () {
     chmod a+r /etc/apt/keyrings/docker.asc
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$DISTRO $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
     apt_q update
+    # Com disco próprio em /var/io, o Docker já nasce nele: o disco do sistema fica só para o sistema.
+    if data_own_disk; then docker_mounts_on; fi
     apt_q install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
   fi
 
@@ -930,6 +933,7 @@ cmd_status () {
   check "Sudo clássico (não o sudo-rs)" sudo_classic
   check "Docker do repositório oficial (sem snap)" bash -c "dpkg -s docker-ce > /dev/null && ! snap list docker > /dev/null 2>&1"
   check "Docker Compose" docker compose version
+  if data_own_disk && ! docker_custom_root; then check "Imagens do Docker no disco de dados (senão: docker-disk)" docker_on_data; fi
   check "Usuário io no grupo docker" bash -c "id -nG io | tr ' ' '\n' | grep -qx docker"
   check "$DATA do io, modo 700" bash -c "[ \"\$(stat -c '%U %a' $DATA)\" = 'io 700' ]"
   check "Sudoers do io válido" visudo -cf /etc/sudoers.d/io
@@ -1882,11 +1886,260 @@ cmd_migrate () {
   cmd_status
 }
 
+# --------------------------------------------------------------------------------------------------------------------
+# Armazenamento do Docker no disco de dados (docker-disk)
+#
+# O disco do sistema é só do sistema. Com um disco próprio em /var/io, as imagens, as camadas e o cache do Docker também
+# ficam nele: os volumes já iam para lá, mas o /var/lib/containerd e o /var/lib/docker enchiam a raiz (hub.agro.rocks,
+# 17/12/2026: raiz de 40 GB cheia com dois runtimes, e 2 TB livres ao lado).
+#
+# São montagens (bind) sobre os dois caminhos de sempre, e não outro data-root: nada na configuração do Docker, do
+# containerd ou nos contêineres existentes muda. O Docker só sobe com as montagens no lugar (RequiresMountsFor): se o
+# disco de dados não montar, ele não recomeça vazio na raiz.
+# --------------------------------------------------------------------------------------------------------------------
+
+STORE=$DATA/.docker-storage
+STORE_DIRS=(containerd docker)
+OLD_SUFFIX=before-docker-disk
+DISK_DROPIN=embrapa-io-docker-disk.conf
+
+data_own_disk () { [ "$(findmnt -n -o TARGET --target "$DATA" 2> /dev/null | tail -1)" = "$DATA" ]; }
+
+docker_on_data () {
+  local d
+  for d in "${STORE_DIRS[@]}"; do
+    mountpoint -q "/var/lib/$d" && [ "$(stat -c %d "/var/lib/$d")" = "$(stat -c %d "$DATA")" ] || return 1
+  done
+}
+
+# Quem já apontou o Docker ou o containerd para outro lugar fica como está.
+docker_custom_root () {
+  grep -qs '"data-root"' /etc/docker/daemon.json && return 0
+  grep -Eqs "^[[:space:]]*root[[:space:]]*=[[:space:]]*['\"]" /etc/containerd/config.toml \
+    && ! grep -Eqs "^[[:space:]]*root[[:space:]]*=[[:space:]]*['\"]/var/lib/containerd['\"]" /etc/containerd/config.toml
+}
+
+docker_mounts_on () {
+  local d
+  install -d -m 700 -o root -g root "$STORE" || return 1
+  for d in "${STORE_DIRS[@]}"; do
+    mkdir -p "$STORE/$d" "/var/lib/$d" || return 1
+    grep -q "^$STORE/$d " /etc/fstab \
+      || echo "$STORE/$d /var/lib/$d none bind,nofail,x-systemd.requires-mounts-for=$DATA 0 0" >> /etc/fstab || return 1
+    mkdir -p "/etc/systemd/system/$d.service.d" || return 1
+    printf '# Embrapa I/O (cluster.sh docker-disk)\n[Unit]\nRequiresMountsFor=/var/lib/containerd /var/lib/docker\n' \
+      > "/etc/systemd/system/$d.service.d/$DISK_DROPIN" || return 1
+  done
+  systemctl daemon-reload || return 1
+  for d in "${STORE_DIRS[@]}"; do mountpoint -q "/var/lib/$d" || mount "/var/lib/$d" || return 1; done
+  docker_on_data
+}
+
+docker_mounts_off () {
+  local d
+  for d in "${STORE_DIRS[@]}"; do
+    if mountpoint -q "/var/lib/$d"; then umount "/var/lib/$d" || return 1; fi
+    sed -i "\#^$STORE/$d #d" /etc/fstab
+    rm -f "/etc/systemd/system/$d.service.d/$DISK_DROPIN"
+  done
+  systemctl daemon-reload
+}
+
+# Assinatura de uma árvore: caminhos, tipos, donos, modos, tamanhos, datas, destinos, dispositivos e atributos estendidos
+# (as camadas do overlayfs dependem deles). Não segue montagens.
+tree_signature () {
+  python3 - "$1" << 'PY'
+import hashlib, os, stat, sys
+root = sys.argv[1]; device = os.lstat(root).st_dev; total = files = 0; lines = []
+def note(path):
+    global total, files
+    s = os.lstat(path)
+    if stat.S_ISSOCK(s.st_mode): return
+    entry = [os.path.relpath(path, root), oct(s.st_mode), s.st_uid, s.st_gid, s.st_rdev]
+    if stat.S_ISREG(s.st_mode): entry += [s.st_size, int(s.st_mtime)]; total += s.st_size; files += 1
+    if stat.S_ISLNK(s.st_mode): entry.append(os.readlink(path))
+    entry += [(n, os.getxattr(path, n, follow_symlinks=False)) for n in sorted(os.listxattr(path, follow_symlinks=False))]
+    lines.append(repr(entry))
+note(root)
+for base, dirs, names in os.walk(root):
+    dirs[:] = [d for d in dirs if os.path.islink(os.path.join(base, d)) or os.lstat(os.path.join(base, d)).st_dev == device]
+    for n in dirs + names: note(os.path.join(base, n))
+print(hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest(), files, total)
+PY
+}
+
+docker_services_stop () {
+  local m try
+  systemctl stop docker.socket docker.service || return 1
+  # O plugin do Loki é ele próprio um contêiner, que o live-restore deixa de pé quando o Docker para. Encerra-se só o
+  # processo: com o plugin desabilitado, o Docker não sobe («plugin loki found but disabled»); habilitado, ele o religa.
+  if systemctl is-active -q containerd.service; then
+    for m in $(ctr -n plugins.moby tasks ls -q); do
+      ctr -n plugins.moby tasks kill -s SIGKILL "$m"
+      for try in $(seq 10); do ctr -n plugins.moby tasks rm "$m" > /dev/null 2>&1 && break; sleep 1; done
+      ctr -n plugins.moby containers rm "$m"
+    done
+  fi
+  systemctl stop containerd.service || return 1
+  for try in $(seq 20); do pgrep -f containerd-shim > /dev/null || break; sleep 1; done
+  if pgrep -f containerd-shim > /dev/null; then echo "ainda há contêiner rodando:"; pgrep -af containerd-shim; return 1; fi
+  # Volumes e camadas que ficaram montados, do mais fundo para o mais raso (nunca os dois caminhos em si).
+  while read -r m; do umount "$m" || return 1; done \
+    < <(findmnt -rn -o TARGET | grep -E '^(/var/lib/(docker|containerd)|/run/containerd)/' | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-)
+}
+
+docker_services_start () {
+  systemctl start containerd.service docker.socket docker.service && docker info > /dev/null
+}
+
+running_containers () { # id e saúde, do mais antigo para o mais novo
+  local id
+  docker ps -q --no-trunc | tac | while read -r id; do
+    echo "$id $(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id")"
+  done
+}
+
+# Os contêineres da lista (id e saúde de antes) de pé e, os que eram saudáveis, saudáveis de novo.
+containers_back () {
+  local id health now left try
+  while read -r id health; do docker start "$id" > /dev/null; done < "$STORE/containers"
+  for try in $(seq 60); do
+    left=0
+    while read -r id health; do
+      now=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id" 2> /dev/null)
+      case "$health:$now" in healthy:'running healthy') ;; healthy:*) left=1 ;; *:running\ *) ;; *) left=1 ;; esac
+    done < "$STORE/containers"
+    [ $left = 0 ] && return 0
+    sleep 5
+  done
+  return 1
+}
+
+# Volta os dois diretórios antigos para o lugar. Só enquanto o --clean não os apagou.
+docker_disk_restore () {
+  local d moved=0
+  for d in "${STORE_DIRS[@]}"; do [ -d "/var/lib/$d.$OLD_SUFFIX" ] && moved=1; done
+  if [ $moved = 0 ]; then docker_services_start; return; fi # nada saiu do lugar: basta religar
+  docker_services_stop || return 1
+  docker_mounts_off || return 1
+  for d in "${STORE_DIRS[@]}"; do
+    [ -d "/var/lib/$d.$OLD_SUFFIX" ] || continue
+    if [ -d "/var/lib/$d" ]; then rmdir "/var/lib/$d" || return 1; fi
+    mv "/var/lib/$d.$OLD_SUFFIX" "/var/lib/$d" || return 1
+  done
+  docker_services_start
+}
+
+docker_disk_move () { # com os contêineres já parados
+  local d before after
+  docker_services_stop || return 1
+  install -d -m 700 -o root -g root "$STORE"
+  for d in "${STORE_DIRS[@]}"; do
+    say "  … copiando /var/lib/$d"
+    rm -rf "${STORE:?}/$d" && mkdir -p "$STORE/$d" && cp -ax "/var/lib/$d/." "$STORE/$d/" || return 1
+    chown --reference="/var/lib/$d" "$STORE/$d"; chmod --reference="/var/lib/$d" "$STORE/$d"
+    before=$(tree_signature "/var/lib/$d") && after=$(tree_signature "$STORE/$d") || return 1
+    echo "$d: $before | $after"
+    [ "$before" = "$after" ] || { echo "a cópia de /var/lib/$d não confere"; return 1; }
+    ok "/var/lib/$d copiado e conferido ($(echo "$before" | awk '{ printf "%d arquivos, %.1f GB", $2, $3 / 1e9 }'))"
+  done
+  sync
+  for d in "${STORE_DIRS[@]}"; do mv "/var/lib/$d" "/var/lib/$d.$OLD_SUFFIX" || return 1; done
+  docker_mounts_on && docker_services_start || return 1
+  docker image ls -q --no-trunc | sort -u | cmp - "$STORE/images" || { echo "a lista de imagens mudou"; return 1; }
+}
+
+cmd_docker_disk () {
+  need_root
+  local action=${1:-} used free d old=0
+  touch "$LOG"
+  for d in "${STORE_DIRS[@]}"; do [ -d "/var/lib/$d.$OLD_SUFFIX" ] && old=1; done
+
+  say "Embrapa I/O — armazenamento do Docker no disco de dados (cluster.sh $VERSION)"
+  say ""
+  data_own_disk || die "$DATA não é um disco próprio: não há para onde levar o armazenamento do Docker."
+  docker_apt || die "Só com o Docker do repositório oficial."
+  docker_custom_root && die "O Docker ou o containerd já apontam para outra pasta (data-root no daemon.json ou root no config.toml): nada a fazer por aqui."
+
+  case "$action" in
+    ''|--apply) ;;
+    --clean)
+      docker_on_data || die "O armazenamento ainda não está no disco de dados."
+      [ $old = 1 ] || { say "Nada a apagar: não há cópia antiga no disco do sistema."; return 0; }
+      docker info > /dev/null 2>&1 || die "O Docker não está respondendo: a cópia antiga fica até ele voltar."
+      for d in "${STORE_DIRS[@]}"; do rm -rf --one-file-system "/var/lib/$d.$OLD_SUFFIX"; done
+      rm -f "$STORE/containers" "$STORE/images"
+      ok "Cópia antiga apagada. Disco do sistema: $(df -h --output=avail / | tail -1 | tr -d ' ') livres."
+      return 0 ;;
+    --rollback)
+      [ $old = 1 ] || die "Não há cópia antiga para voltar."
+      running_containers > "$STORE/containers"
+      trap '' HUP INT TERM
+      # shellcheck disable=SC2046
+      if [ -s "$STORE/containers" ]; then docker stop -t 60 $(cut -d' ' -f1 "$STORE/containers") >> "$LOG" 2>&1; fi
+      docker_disk_restore >> "$LOG" 2>&1 || die "A volta falhou. Detalhes em $LOG."
+      containers_back >> "$LOG" 2>&1 || die "O armazenamento voltou para o disco do sistema, mas há contêiner fora do ar: confira com 'docker ps -a'."
+      ok "Armazenamento de volta no disco do sistema, com os contêineres no ar."
+      return 0 ;;
+    *) die "Uso: sh cluster.sh docker-disk [--apply | --clean | --rollback]" ;;
+  esac
+
+  if docker_on_data; then
+    ok "O armazenamento do Docker já está no disco de dados."
+    [ $old = 1 ] && say "  ⚠️  A cópia antiga ainda ocupa o disco do sistema: confira as builds e rode 'sh $0 docker-disk --clean'."
+    return 0
+  fi
+  [ $old = 0 ] || die "Há uma cópia antiga em /var/lib/*.$OLD_SUFFIX, de uma tentativa interrompida. Confira antes de seguir."
+
+  used=$(du -xsBM --total /var/lib/containerd /var/lib/docker 2> /dev/null | tail -1 | cut -f1 | tr -dc 0-9)
+  free=$(df -BM --output=avail "$DATA" | tail -1 | tr -dc 0-9)
+  say "  Disco do sistema: $(df -h --output=avail / | tail -1 | tr -d ' ') livres · Docker ocupa $((used / 1024)) GB dele"
+  say "  Disco de dados ($DATA): $((free / 1024)) GB livres"
+  say "  Contêineres no ar: $(docker ps -q | wc -l)"
+  [ "$free" -gt $((used * 12 / 10)) ] || die "Não cabe no disco de dados, com folga de 20%."
+
+  if [ "$action" != --apply ]; then
+    say ""
+    say "Nada foi alterado. O --apply apaga o cache de construção, PARA todos os contêineres, copia e confere, e os liga de novo."
+    say "A cópia antiga fica até o --clean, e o --rollback volta a ela. Para aplicar: sh $0 docker-disk --apply"
+    return 0
+  fi
+
+  say ""
+  say "  … apagando o cache de construção"
+  docker builder prune -af >> "$LOG" 2>&1
+  install -d -m 700 -o root -g root "$STORE"
+  running_containers > "$STORE/containers"
+  docker image ls -q --no-trunc | sort -u > "$STORE/images"
+
+  # Daqui até os contêineres voltarem, a queda da sessão SSH ou um Ctrl+C não interrompem.
+  trap '' HUP INT TERM
+  local began=$SECONDS
+  say "  … parando $(wc -l < "$STORE/containers") contêineres"
+  # shellcheck disable=SC2046
+  if [ -s "$STORE/containers" ]; then docker stop -t 60 $(cut -d' ' -f1 "$STORE/containers") >> "$LOG" 2>&1; fi
+
+  if ! docker_disk_move >> "$LOG" 2>&1; then
+    bad "A mudança falhou: voltando ao disco do sistema"
+    docker_disk_restore >> "$LOG" 2>&1 && containers_back >> "$LOG" 2>&1 \
+      && die "Nada mudou: o Docker está no disco do sistema, com os contêineres no ar. Detalhes em $LOG."
+    die "A volta também falhou. A cópia antiga está em /var/lib/*.$OLD_SUFFIX (ou no lugar de sempre). Detalhes em $LOG."
+  fi
+  if ! containers_back >> "$LOG" 2>&1; then
+    docker ps -a --format '{{.Names}}: {{.Status}}' | while read -r d; do say "     $d"; done
+    die "O armazenamento está no disco de dados, mas nem todos os contêineres voltaram em 5 minutos. Confira acima; para desfazer: sh $0 docker-disk --rollback"
+  fi
+  ok "Docker no disco de dados, com os $(wc -l < "$STORE/containers") contêineres no ar ($((SECONDS - began)) s de parada)"
+  say ""
+  say "Confira as builds. Depois, libere o disco do sistema: sh $0 docker-disk --clean"
+}
+
 case "${1:-help}" in
   setup) shift; cmd_setup "$@" ;;
   migrate) shift; cmd_migrate "$@" ;;
   status) touch "$LOG" 2> /dev/null; cmd_status ;;
   repair) touch "$LOG" 2> /dev/null; cmd_repair ;;
+  docker-disk) shift; cmd_docker_disk "$@" ;;
   version) echo "$VERSION" ;;
-  *) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

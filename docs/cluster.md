@@ -204,6 +204,7 @@ Tudo o que foi instalado veio do `cluster.sh`, versionado na plataforma, que pod
 ```bash
 sh /root/cluster.sh status   # confere a máquina, item a item, sem alterar nada
 sh /root/cluster.sh repair   # reaplica os ajustes: sysctl, sudo, usuário io, CRONs, Alloy e nginx
+sh /root/cluster.sh docker-disk   # imagens do Docker no disco de dados: diagnostica, sem alterar nada (--apply move)
 ```
 
 Para usar a versão mais recente do script, baixe-o de novo antes (`curl -fsSL https://embrapa.io/cluster.sh -o /root/cluster.sh`).
